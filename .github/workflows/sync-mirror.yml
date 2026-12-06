@@ -1,0 +1,170 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+name: Sync Arch Linux Mirror
+
+on:
+  schedule:
+    - cron: "15 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional ShakeWM release tag (e.g. v0.5.0); defaults to latest"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: pages-arch
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Latest Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
+      version: ${{ steps.rel.outputs.version }}
+      sha256: ${{ steps.rel.outputs.sha256 }}
+    steps:
+      - name: Resolve release tag and source SHA-256
+        id: rel
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh release view --repo Leitwolf11/ShakeWM --json tagName --jq '.tagName')"
+          fi
+          VERSION="${TAG#v}"
+          curl -fsSL "https://github.com/Leitwolf11/ShakeWM/archive/refs/tags/${TAG}.tar.gz" -o src.tar.gz
+          SHA256="$(sha256sum src.tar.gz | awk '{print $1}')"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Arch Package (${{ matrix.arch }})
+    needs: [resolve]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            image: archlinux:base-devel
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: lopsided/archlinux:devel
+    steps:
+      - name: Build package in Arch container
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SHA256: ${{ needs.resolve.outputs.sha256 }}
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir -p pkgbuild out
+          curl -fsSL "https://raw.githubusercontent.com/Leitwolf11/ShakeWM/${TAG}/packaging/arch/PKGBUILD" -o pkgbuild/PKGBUILD.in
+          curl -fsSL "https://raw.githubusercontent.com/Leitwolf11/ShakeWM/${TAG}/packaging/render-templates.sh" -o pkgbuild/render-templates.sh
+          chmod +x pkgbuild/render-templates.sh
+          sed -E \
+            -e "s/^pkgver=.*/pkgver=${VERSION}/" \
+            -e "s/^sha256sums=\('.*'\)/sha256sums=('${SHA256}')/" \
+            pkgbuild/PKGBUILD.in > pkgbuild/PKGBUILD
+          docker run --rm \
+            -v "$PWD/pkgbuild:/build" \
+            -v "$PWD/out:/out" \
+            "$IMAGE" \
+            bash -euo pipefail -c '
+              pacman-key --init || true
+              pacman -Syu --noconfirm base-devel rust pkgconf libxkbcommon libxkbcommon-x11 libxcb
+              useradd -m builder
+              cp -a /build /home/builder/pkg
+              chown -R builder:builder /home/builder/pkg
+              su - builder -c "cd /home/builder/pkg && makepkg --noconfirm"
+              cp /home/builder/pkg/*.pkg.tar.* /out/
+            '
+
+      - name: Upload built package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arch-pkg-${{ matrix.arch }}
+          path: out/*.pkg.tar.*
+
+  publish:
+    name: Sign & Publish GitHub Pages
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write # Deploy signed Arch repo to GitHub Pages
+      id-token: write # GitHub Pages OIDC attestation
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout mirror metadata
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download x86_64 package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arch-pkg-x86_64
+          path: site/x86_64
+
+      - name: Download aarch64 package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arch-pkg-aarch64
+          path: site/aarch64
+
+      - name: Sign packages and build pacman repo databases
+        env:
+          GPG_PRIV: ${{ secrets.ARCH_GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.ARCH_GPG_KEY_ID }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          cp shakewm.gpg site/shakewm.gpg
+          printf '<!doctype html><title>ShakeMirror-ArchLinux</title><h1>ShakeMirror-ArchLinux (%s)</h1><ul><li><a href="x86_64/">x86_64</a></li><li><a href="aarch64/">aarch64</a></li><li><a href="shakewm.gpg">shakewm.gpg</a></li></ul>\n' "$TAG" > site/index.html
+          docker run --rm \
+            -e GPG_PRIV -e GPG_KEY_ID \
+            -v "$PWD/site:/site" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              export GNUPGHOME=/tmp/gnupg
+              mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+              printf "%s" "$GPG_PRIV" | gpg --batch --import
+              for arch in x86_64 aarch64; do
+                cd "/site/$arch"
+                for pkg in *.pkg.tar.*; do
+                  gpg --batch --yes --detach-sign --use-agent --no-armor -u "$GPG_KEY_ID" "$pkg"
+                done
+                repo-add --sign --key "$GPG_KEY_ID" shakewm.db.tar.gz *.pkg.tar.*
+              done
+            '
+
+      - name: Configure Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
