@@ -150,10 +150,10 @@ jobs:
               printf "%s" "$GPG_PRIV" | gpg --batch --import
               for arch in x86_64 aarch64; do
                 cd "/site/$arch"
-                for pkg in *.pkg.tar.*; do
+                for pkg in *.pkg.tar.zst; do
                   gpg --batch --yes --detach-sign --use-agent --no-armor -u "$GPG_KEY_ID" "$pkg"
                 done
-                repo-add --sign --key "$GPG_KEY_ID" shakewm.db.tar.gz *.pkg.tar.*
+                repo-add --sign --key "$GPG_KEY_ID" shakewm.db.tar.gz *.pkg.tar.zst
               done
             '
 
